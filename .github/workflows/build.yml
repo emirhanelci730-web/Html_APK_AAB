@@ -123,9 +123,10 @@ jobs:
           ORIENTATION: ${{ github.event.inputs.orientation }}
           FULLSCREEN: ${{ github.event.inputs.fullscreen }}
           SPLASH_COLOR: ${{ github.event.inputs.splash_color }}
+          PERMISSIONS_JSON: ${{ github.event.inputs.permissions }}
         run: |
           python3 - <<'PY'
-          import os, xml.etree.ElementTree as ET
+          import json, os, xml.etree.ElementTree as ET
 
           manifest_path = "workspace/android/app/src/main/AndroidManifest.xml"
           ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
@@ -135,11 +136,30 @@ jobs:
 
           app_elem = root.find("application")
           if app_elem is not None:
-              app_elem.set(ns + "label", os.environ["APP_NAME"])
+              app_elem.set(ns + "label", os.environ.get("APP_NAME", "App"))
 
+          orientation = os.environ.get("ORIENTATION", "unspecified")
           for act in root.findall(".//activity"):
-              if os.environ["ORIENTATION"] in ("portrait", "landscape", "unspecified"):
-                  act.set(ns + "screenOrientation", os.environ["ORIENTATION"])
+              if orientation in ("portrait", "landscape", "unspecified"):
+                  act.set(ns + "screenOrientation", orientation)
+
+          existing_perms = {
+              elem.get(ns + "name")
+              for elem in root.findall("uses-permission")
+              if elem.get(ns + "name")
+          }
+          try:
+              perms = json.loads(os.environ.get("PERMISSIONS_JSON", "[]"))
+          except Exception:
+              perms = []
+          if isinstance(perms, list):
+              for p in perms:
+                  if isinstance(p, str) and p.strip():
+                      full_perm = p if p.startswith("android.permission.") else f"android.permission.{p}"
+                      if full_perm not in existing_perms:
+                          perm_elem = ET.Element("uses-permission", {ns + "name": full_perm})
+                          root.insert(0, perm_elem)
+                          existing_perms.add(full_perm)
 
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
           PY
@@ -148,6 +168,33 @@ jobs:
         working-directory: workspace
         run: |
           npx cap sync android
+
+      - name: Configure release signing if keystore secret is provided
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > workspace/android/app/release-key.jks
+            cat <<EOF >> workspace/android/app/build.gradle
+          android {
+              signingConfigs {
+                  release {
+                      storeFile file('release-key.jks')
+                      storePassword '${KEYSTORE_PASSWORD}'
+                      keyAlias '${KEY_ALIAS}'
+                      keyPassword '${KEYSTORE_PASSWORD}'
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                  }
+              }
+          }
+          EOF
+          fi
 
       - name: Build Android AAB and APK
         working-directory: workspace/android

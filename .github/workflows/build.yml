@@ -57,7 +57,7 @@ on:
         type: string
 
 env:
-    WORKER_URL: ${{ vars.WORKER_URL || 'https://apk-builder.emirhanelci730.workers.dev' }}
+  WORKER_URL: ${{ vars.WORKER_URL || 'https://apk-builder.emirhanelci730.workers.dev' }}
   WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
   JOB_ID: ${{ github.event.inputs.job_id }}
 

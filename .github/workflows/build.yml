@@ -56,12 +56,24 @@ on:
         default: '#12161c'
         type: string
 
+env:
+  WORKER_URL: ${{ vars.WORKER_URL }}
+  WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
+  JOB_ID: ${{ github.event.inputs.job_id }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Progress helper
+        run: |
+          cat > /tmp/progress.sh <<'EOF'
+          #!/bin/bash
+          echo "STAGE=$1" >> "$GITHUB_ENV"
+          curl -s -X POST -H "X-Secret: $WORKER_SECRET" "$WORKER_URL/progress/$JOB_ID?stage=$1" >/dev/null || true
+          EOF
+          chmod +x /tmp/progress.sh
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -74,15 +86,13 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licenses (preinstalled SDK)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
 
       - name: Download project archive from Worker
-        env:
-          WORKER_URL: ${{ vars.WORKER_URL }}
-          WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
-          JOB_ID: ${{ github.event.inputs.job_id }}
         run: |
+          /tmp/progress.sh getfile
           mkdir -p workspace/www
           curl -fsSL -H "X-Secret: $WORKER_SECRET" "$WORKER_URL/zip/$JOB_ID" -o workspace/project.zip
           unzip -q workspace/project.zip -d workspace/www
@@ -92,62 +102,60 @@ jobs:
               cp "$FIRST_HTML" workspace/www/index.html
             fi
           fi
+          if [ ! -f workspace/www/index.html ]; then
+            echo "index.html bulunamadi"
+            exit 1
+          fi
 
-      - name: Prepare Capacitor project and install Google Auth plugin
+      - name: Prepare Capacitor project
         working-directory: workspace
         env:
           APP_NAME: ${{ github.event.inputs.app_name }}
           PACKAGE_NAME: ${{ github.event.inputs.package_name }}
         run: |
+          /tmp/progress.sh cap
           npm init -y >/dev/null 2>&1
-          npm install @capacitor/core @capacitor/cli @capacitor/android @codetrix-studio/capacitor-google-auth
-          npx cap init "$APP_NAME" "$PACKAGE_NAME" --web-dir www --non-interactive
+          npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npx cap init "$APP_NAME" "$PACKAGE_NAME" --web-dir www
           npx cap add android
 
-      - name: Copy google-services.json if available
-        env:
-          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
-        run: |
-          if [ -f "google-services.json" ]; then
-            cp google-services.json workspace/android/app/google-services.json
-          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            echo "$GOOGLE_SERVICES_JSON" > workspace/android/app/google-services.json
-          fi
-
-      - name: Configure Android manifest, splash and version
+      - name: Configure manifest, version, splash, fullscreen and icon
         env:
           APP_NAME: ${{ github.event.inputs.app_name }}
-          PACKAGE_NAME: ${{ github.event.inputs.package_name }}
           VERSION_NAME: ${{ github.event.inputs.version_name }}
           VERSION_CODE: ${{ github.event.inputs.version_code }}
           ORIENTATION: ${{ github.event.inputs.orientation }}
           FULLSCREEN: ${{ github.event.inputs.fullscreen }}
           SPLASH_COLOR: ${{ github.event.inputs.splash_color }}
           PERMISSIONS_JSON: ${{ github.event.inputs.permissions }}
+          HAS_ICON: ${{ github.event.inputs.has_icon }}
         run: |
-          python3 - <<'PY'
-          import json, os, xml.etree.ElementTree as ET
+          /tmp/progress.sh settings
 
-          manifest_path = "workspace/android/app/src/main/AndroidManifest.xml"
-          ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+          python3 - <<'PY'
+          import json, os, re, glob
+          import xml.etree.ElementTree as ET
+
+          base = "workspace/android/app/src/main"
+          manifest_path = base + "/AndroidManifest.xml"
+          ns_uri = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", ns_uri)
+          ns = "{" + ns_uri + "}"
           tree = ET.parse(manifest_path)
           root = tree.getroot()
-          ns = "{http://schemas.android.com/apk/res/android}"
 
           app_elem = root.find("application")
           if app_elem is not None:
               app_elem.set(ns + "label", os.environ.get("APP_NAME", "App"))
 
           orientation = os.environ.get("ORIENTATION", "unspecified")
+          if orientation == "auto":
+              orientation = "unspecified"
           for act in root.findall(".//activity"):
               if orientation in ("portrait", "landscape", "unspecified"):
                   act.set(ns + "screenOrientation", orientation)
 
-          existing_perms = {
-              elem.get(ns + "name")
-              for elem in root.findall("uses-permission")
-              if elem.get(ns + "name")
-          }
+          existing = {e.get(ns + "name") for e in root.findall("uses-permission") if e.get(ns + "name")}
           try:
               perms = json.loads(os.environ.get("PERMISSIONS_JSON", "[]"))
           except Exception:
@@ -155,36 +163,115 @@ jobs:
           if isinstance(perms, list):
               for p in perms:
                   if isinstance(p, str) and p.strip():
-                      full_perm = p if p.startswith("android.permission.") else f"android.permission.{p}"
-                      if full_perm not in existing_perms:
-                          perm_elem = ET.Element("uses-permission", {ns + "name": full_perm})
-                          root.insert(0, perm_elem)
-                          existing_perms.add(full_perm)
-
+                      full = p if p.startswith("android.permission.") else "android.permission." + p
+                      if full not in existing:
+                          root.insert(0, ET.Element("uses-permission", {ns + "name": full}))
+                          existing.add(full)
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+
+          # surum
+          gp = "workspace/android/app/build.gradle"
+          g = open(gp).read()
+          g = re.sub(r"versionCode\s+\d+", "versionCode " + os.environ["VERSION_CODE"], g, count=1)
+          g = re.sub(r'versionName\s+"[^"]*"', 'versionName "' + os.environ["VERSION_NAME"] + '"', g, count=1)
+          open(gp, "w").write(g)
+
+          # acilis ekrani rengi
+          color = os.environ.get("SPLASH_COLOR", "#12161c")
+          if re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+              for f in glob.glob(base + "/res/drawable*/splash.png"):
+                  os.remove(f)
+              os.makedirs(base + "/res/drawable", exist_ok=True)
+              open(base + "/res/drawable/splash.xml", "w").write(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">\n'
+                  '    <solid android:color="' + color + '" />\n'
+                  '</shape>\n'
+              )
+
+          # tam ekran
+          if os.environ.get("FULLSCREEN") == "true":
+              sp = base + "/res/values/styles.xml"
+              s = open(sp).read()
+              s = re.sub(
+                  r'(<style name="AppTheme\.NoActionBar"[^>]*>)',
+                  r'\1\n        <item name="android:windowFullscreen">true</item>',
+                  s, count=1
+              )
+              open(sp, "w").write(s)
           PY
 
-      - name: Sync Capacitor Android project
+          if [ "$HAS_ICON" = "true" ]; then
+            curl -fsSL -H "X-Secret: $WORKER_SECRET" "$WORKER_URL/icon/$JOB_ID" -o /tmp/icon.png
+            pip install pillow -q
+            python3 - <<'PY'
+          from PIL import Image
+          import os
+          res = "workspace/android/app/src/main/res"
+          icon = Image.open("/tmp/icon.png").convert("RGBA")
+          dens = {"mdpi": (48, 108), "hdpi": (72, 162), "xhdpi": (96, 216), "xxhdpi": (144, 324), "xxxhdpi": (192, 432)}
+          for d, (legacy, fg) in dens.items():
+              folder = res + "/mipmap-" + d
+              if not os.path.isdir(folder):
+                  continue
+              small = icon.resize((legacy, legacy), Image.LANCZOS)
+              small.save(folder + "/ic_launcher.png")
+              small.save(folder + "/ic_launcher_round.png")
+              inner = int(fg * 0.7)
+              canvas = Image.new("RGBA", (fg, fg), (0, 0, 0, 0))
+              pic = icon.resize((inner, inner), Image.LANCZOS)
+              off = (fg - inner) // 2
+              canvas.paste(pic, (off, off), pic)
+              canvas.save(folder + "/ic_launcher_foreground.png")
+          PY
+          fi
+
+      - name: Prepare signing keys
+        env:
+          SIGN_MODE: ${{ github.event.inputs.sign_mode }}
+          APP_NAME: ${{ github.event.inputs.app_name }}
+        run: |
+          /tmp/progress.sh keys
+          KS=workspace/android/app/release-key.jks
+          if [ "$SIGN_MODE" = "own" ]; then
+            curl -fsSL -H "X-Secret: $WORKER_SECRET" "$WORKER_URL/ukeystore/$JOB_ID" -o "$KS"
+            curl -fsSL -H "X-Secret: $WORKER_SECRET" "$WORKER_URL/sign/$JOB_ID" -o /tmp/sign.json
+            python3 - <<'PY'
+          import json, os
+          d = json.load(open("/tmp/sign.json"))
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("KS_ALIAS=" + d["alias"] + "\n")
+              f.write("KS_STORE_PASS=" + d["storePass"] + "\n")
+              f.write("KS_KEY_PASS=" + d["keyPass"] + "\n")
+          for k in ("storePass", "keyPass"):
+              print("::add-mask::" + d[k])
+          PY
+          else
+            PASS=$(openssl rand -hex 12)
+            echo "::add-mask::$PASS"
+            keytool -genkeypair -keystore "$KS" -alias upload -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$PASS" -keypass "$PASS" -dname "CN=App, O=APK Builder, C=TR"
+            {
+              echo "KS_ALIAS=upload"
+              echo "KS_STORE_PASS=$PASS"
+              echo "KS_KEY_PASS=$PASS"
+            } >> "$GITHUB_ENV"
+            printf 'Anahtar takma adi (alias): upload\nAnahtar deposu sifresi: %s\nAnahtar sifresi: %s\n' "$PASS" "$PASS" > workspace/keyinfo.txt
+          fi
+
+      - name: Configure Gradle signing and sync
         working-directory: workspace
         run: |
-          npx cap sync android
+          /tmp/progress.sh sign
+          cat >> android/app/build.gradle <<'EOF'
 
-      - name: Configure release signing if keystore secret is provided
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > workspace/android/app/release-key.jks
-            cat <<EOF >> workspace/android/app/build.gradle
           android {
               signingConfigs {
                   release {
                       storeFile file('release-key.jks')
-                      storePassword '${KEYSTORE_PASSWORD}'
-                      keyAlias '${KEY_ALIAS}'
-                      keyPassword '${KEYSTORE_PASSWORD}'
+                      storePassword System.getenv('KS_STORE_PASS')
+                      keyAlias System.getenv('KS_ALIAS')
+                      keyPassword System.getenv('KS_KEY_PASS')
                   }
               }
               buildTypes {
@@ -194,31 +281,35 @@ jobs:
               }
           }
           EOF
-          fi
+          npx cap sync android
 
-      - name: Build Android AAB and APK
+      - name: Build APK and AAB
         working-directory: workspace/android
         run: |
+          /tmp/progress.sh gradle
           chmod +x gradlew
-          ./gradlew bundleRelease assembleRelease
+          ./gradlew assembleRelease bundleRelease --no-daemon
 
-      - name: Upload build artifacts to Worker
-        env:
-          WORKER_URL: ${{ vars.WORKER_URL }}
-          WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
-          JOB_ID: ${{ github.event.inputs.job_id }}
+      - name: Upload results to Worker
         run: |
-          AAB_PATH=$(find workspace/android/app/build/outputs/bundle/release -name "*.aab" | head -n 1)
+          /tmp/progress.sh send
           APK_PATH=$(find workspace/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          if [ -n "$AAB_PATH" ]; then
-            curl -fsSL -X PUT \
-              -H "X-Secret: $WORKER_SECRET" \
-              --data-binary @"$AAB_PATH" \
-              "$WORKER_URL/result/$JOB_ID?type=aab"
+          AAB_PATH=$(find workspace/android/app/build/outputs/bundle/release -name "*.aab" | head -n 1)
+          if [ -z "$APK_PATH" ] || [ -z "$AAB_PATH" ]; then
+            echo "APK veya AAB bulunamadi"
+            exit 1
           fi
-          if [ -n "$APK_PATH" ]; then
-            curl -fsSL -X PUT \
-              -H "X-Secret: $WORKER_SECRET" \
-              --data-binary @"$APK_PATH" \
-              "$WORKER_URL/result/$JOB_ID?type=apk"
+          curl -fsS -X PUT -H "X-Secret: $WORKER_SECRET" --data-binary @"$APK_PATH" "$WORKER_URL/result/$JOB_ID?type=apk"
+          if [ -f workspace/keyinfo.txt ]; then
+            curl -fsS -X PUT -H "X-Secret: $WORKER_SECRET" --data-binary @workspace/android/app/release-key.jks "$WORKER_URL/result/$JOB_ID?type=keystore"
+            curl -fsS -X PUT -H "X-Secret: $WORKER_SECRET" --data-binary @workspace/keyinfo.txt "$WORKER_URL/result/$JOB_ID?type=keyinfo"
           fi
+          # AAB en son yuklenir: Worker bunu gorunce isi "done" yapar
+          curl -fsS -X PUT -H "X-Secret: $WORKER_SECRET" --data-binary @"$AAB_PATH" "$WORKER_URL/result/$JOB_ID?type=aab"
+
+      - name: Report failure to Worker
+        if: failure()
+        run: |
+          curl -s -X POST -H "X-Secret: $WORKER_SECRET" \
+            --data "Derleme basarisiz oldu (asama: ${STAGE:-bilinmiyor}). GitHub Actions kaydina bak." \
+            "$WORKER_URL/fail/$JOB_ID?code=build" >/dev/null || true

@@ -55,6 +55,16 @@ on:
         required: false
         default: '#12161c'
         type: string
+      plugins:
+        description: 'Plugins JSON Array'
+        required: false
+        default: '[]'
+        type: string
+      admob_app_id:
+        description: 'AdMob App ID'
+        required: false
+        default: ''
+        type: string
 
 env:
   WORKER_URL: ${{ vars.WORKER_URL || 'https://apk-builder.emirhanelci730.workers.dev' }}
@@ -119,8 +129,38 @@ jobs:
           npx cap init "$APP_NAME" "$PACKAGE_NAME" --web-dir www
           npx cap add android
 
+      - name: Install selected plugins
+        working-directory: workspace
+        env:
+          PLUGINS_JSON: ${{ github.event.inputs.plugins }}
+        run: |
+          python3 - > /tmp/pkgs.txt <<'PY'
+          import json, os
+          m = {
+              'admob': '@capacitor-community/admob@7',
+              'billing': 'cordova-plugin-purchase@13',
+              'keepawake': '@capacitor-community/keep-awake@6',
+              'share': '@capacitor/share@7',
+              'haptics': '@capacitor/haptics@7',
+              'localnotif': '@capacitor/local-notifications@7',
+              'app': '@capacitor/app@7',
+          }
+          try:
+              sel = json.loads(os.environ.get('PLUGINS_JSON', '[]'))
+          except Exception:
+              sel = []
+          print(' '.join(m[x] for x in sel if x in m))
+          PY
+          PKGS=$(cat /tmp/pkgs.txt)
+          if [ -n "$PKGS" ]; then
+            echo "Eklentiler kuruluyor: $PKGS"
+            npm install $PKGS
+          fi
+
       - name: Configure manifest, version, splash, fullscreen and icon
         env:
+          PLUGINS_JSON: ${{ github.event.inputs.plugins }}
+          ADMOB_APP_ID: ${{ github.event.inputs.admob_app_id }}
           APP_NAME: ${{ github.event.inputs.app_name }}
           VERSION_NAME: ${{ github.event.inputs.version_name }}
           VERSION_CODE: ${{ github.event.inputs.version_code }}
@@ -160,6 +200,14 @@ jobs:
               perms = json.loads(os.environ.get("PERMISSIONS_JSON", "[]"))
           except Exception:
               perms = []
+          try:
+              plugins = json.loads(os.environ.get("PLUGINS_JSON", "[]"))
+          except Exception:
+              plugins = []
+          auto = {"localnotif": ["POST_NOTIFICATIONS"], "haptics": ["VIBRATE"], "admob": ["ACCESS_NETWORK_STATE"]}
+          if isinstance(perms, list) and isinstance(plugins, list):
+              for pl in plugins:
+                  perms = perms + auto.get(pl, [])
           if isinstance(perms, list):
               for p in perms:
                   if isinstance(p, str) and p.strip():
@@ -167,6 +215,12 @@ jobs:
                       if full not in existing:
                           root.insert(0, ET.Element("uses-permission", {ns + "name": full}))
                           existing.add(full)
+          if isinstance(plugins, list) and "admob" in plugins and app_elem is not None:
+              appid = os.environ.get("ADMOB_APP_ID", "").strip() or "ca-app-pub-3940256099942544~3347511713"
+              ET.SubElement(app_elem, "meta-data", {
+                  ns + "name": "com.google.android.gms.ads.APPLICATION_ID",
+                  ns + "value": appid,
+              })
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
 
           # surum

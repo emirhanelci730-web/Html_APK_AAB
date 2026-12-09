@@ -88,7 +88,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -125,7 +125,7 @@ jobs:
         run: |
           /tmp/progress.sh cap
           npm init -y >/dev/null 2>&1
-          npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npm install @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8
           npx cap init "$APP_NAME" "$PACKAGE_NAME" --web-dir www
           npx cap add android
 
@@ -137,13 +137,13 @@ jobs:
           python3 - > /tmp/pkgs.txt <<'PY'
           import json, os
           m = {
-              'admob': '@capacitor-community/admob@7',
+              'admob': '@capacitor-community/admob@8',
               'billing': 'cordova-plugin-purchase@13',
-              'keepawake': '@capacitor-community/keep-awake@6',
-              'share': '@capacitor/share@7',
-              'haptics': '@capacitor/haptics@7',
-              'localnotif': '@capacitor/local-notifications@7',
-              'app': '@capacitor/app@7',
+              'keepawake': '@capacitor-community/keep-awake@7',
+              'share': '@capacitor/share@8',
+              'haptics': '@capacitor/haptics@8',
+              'localnotif': '@capacitor/local-notifications@8',
+              'app': '@capacitor/app@8',
           }
           try:
               sel = json.loads(os.environ.get('PLUGINS_JSON', '[]'))

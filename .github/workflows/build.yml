@@ -65,6 +65,11 @@ on:
         required: false
         default: ''
         type: string
+      build_aab:
+        description: 'Also build AAB'
+        required: false
+        default: 'false'
+        type: string
 
 env:
   WORKER_URL: ${{ vars.WORKER_URL || 'https://apk-builder.emirhanelci730.workers.dev' }}
@@ -73,9 +78,13 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
+      - name: Clean workspace
+        run: |
+          rm -rf "$GITHUB_WORKSPACE/workspace" /tmp/gradle.log /tmp/npm.log /tmp/pkgs.txt /tmp/sign.json /tmp/icon.png
+
       - name: Progress helper
         run: |
           cat > /tmp/progress.sh <<'EOF'
@@ -144,6 +153,8 @@ jobs:
               'haptics': '@capacitor/haptics@8',
               'localnotif': '@capacitor/local-notifications@8',
               'app': '@capacitor/app@8',
+              'device': '@capacitor/device@8',
+              'filesystem': '@capacitor/filesystem@8',
           }
           try:
               sel = json.loads(os.environ.get('PLUGINS_JSON', '[]'))
@@ -154,7 +165,8 @@ jobs:
           PKGS=$(cat /tmp/pkgs.txt)
           if [ -n "$PKGS" ]; then
             echo "Eklentiler kuruluyor: $PKGS"
-            npm install $PKGS
+            set -o pipefail
+            npm install $PKGS 2>&1 | tee /tmp/npm.log
           fi
 
       - name: Configure manifest, version, splash, fullscreen and icon
@@ -339,31 +351,59 @@ jobs:
 
       - name: Build APK and AAB
         working-directory: workspace/android
+        env:
+          BUILD_AAB: ${{ github.event.inputs.build_aab }}
         run: |
           /tmp/progress.sh gradle
           chmod +x gradlew
-          ./gradlew assembleRelease bundleRelease --no-daemon
+          set -o pipefail
+          if [ "$BUILD_AAB" = "true" ]; then TASKS="assembleRelease bundleRelease"; else TASKS="assembleRelease"; fi
+          ./gradlew $TASKS --no-daemon 2>&1 | tee /tmp/gradle.log
 
       - name: Upload results to Worker
+        env:
+          BUILD_AAB: ${{ github.event.inputs.build_aab }}
         run: |
           /tmp/progress.sh send
           APK_PATH=$(find workspace/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
           AAB_PATH=$(find workspace/android/app/build/outputs/bundle/release -name "*.aab" | head -n 1)
-          if [ -z "$APK_PATH" ] || [ -z "$AAB_PATH" ]; then
-            echo "APK veya AAB bulunamadi"
+          if [ -z "$APK_PATH" ]; then
+            echo "APK bulunamadi"
             exit 1
           fi
-          curl -fsS -X PUT -H "X-Secret: $WORKER_SECRET" --data-binary @"$APK_PATH" "$WORKER_URL/result/$JOB_ID?type=apk"
-          if [ -f workspace/keyinfo.txt ]; then
-            curl -fsS -X PUT -H "X-Secret: $WORKER_SECRET" --data-binary @workspace/android/app/release-key.jks "$WORKER_URL/result/$JOB_ID?type=keystore"
-            curl -fsS -X PUT -H "X-Secret: $WORKER_SECRET" --data-binary @workspace/keyinfo.txt "$WORKER_URL/result/$JOB_ID?type=keyinfo"
+          put() { curl -fsS -X PUT -H "X-Secret: $WORKER_SECRET" --data-binary @"$1" "$WORKER_URL/result/$JOB_ID?type=$2"; }
+          if [ "$BUILD_AAB" = "true" ]; then
+            if [ -z "$AAB_PATH" ]; then
+              echo "AAB bulunamadi"
+              exit 1
+            fi
+            put "$APK_PATH" apk
+            if [ -f workspace/keyinfo.txt ]; then
+              put workspace/android/app/release-key.jks keystore
+              put workspace/keyinfo.txt keyinfo
+            fi
+            # AAB en son yuklenir: Worker bunu gorunce isi "done" yapar
+            put "$AAB_PATH" aab
+          else
+            if [ -f workspace/keyinfo.txt ]; then
+              put workspace/android/app/release-key.jks keystore
+              put workspace/keyinfo.txt keyinfo
+            fi
+            # Sadece APK modunda APK en son yuklenir: Worker bunu gorunce isi "done" yapar
+            put "$APK_PATH" apk
           fi
-          # AAB en son yuklenir: Worker bunu gorunce isi "done" yapar
-          curl -fsS -X PUT -H "X-Secret: $WORKER_SECRET" --data-binary @"$AAB_PATH" "$WORKER_URL/result/$JOB_ID?type=aab"
 
       - name: Report failure to Worker
         if: failure()
         run: |
+          REASON=""
+          if [ -f /tmp/gradle.log ]; then
+            REASON=$(sed -n '/What went wrong/,/\* Try/p' /tmp/gradle.log | sed '1d;$d' | tr '\n' ' ' | tr -s ' ' | cut -c1-350)
+          fi
+          if [ -z "$REASON" ] && [ -f /tmp/npm.log ]; then
+            REASON=$(grep -i 'npm error' /tmp/npm.log | tail -n 4 | cut -c1-120 | tr '\n' ' ' | cut -c1-350)
+          fi
+          if [ -z "$REASON" ]; then REASON="Ayrinti icin GitHub Actions kaydina bak."; fi
           curl -s -X POST -H "X-Secret: $WORKER_SECRET" \
-            --data "Derleme basarisiz oldu (asama: ${STAGE:-bilinmiyor}). GitHub Actions kaydina bak." \
+            --data "Derleme basarisiz (asama: ${STAGE:-unknown}). $REASON" \
             "$WORKER_URL/fail/$JOB_ID?code=build" >/dev/null || true
